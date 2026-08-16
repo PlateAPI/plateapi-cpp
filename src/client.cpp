@@ -69,12 +69,6 @@ std::optional<double> json_opt<double>(const json& j, const std::string& key) {
     return std::nullopt;
 }
 
-template <>
-std::optional<bool> json_opt<bool>(const json& j, const std::string& key) {
-    if (j.contains(key) && !j[key].is_null()) return j[key].get<bool>();
-    return std::nullopt;
-}
-
 static Vehicle parse_vehicle(const json& j) {
     Vehicle v;
     v.make = json_opt<std::string>(j, "make");
@@ -178,7 +172,7 @@ struct PlateAPI::Impl {
         if (curl) curl_easy_cleanup(curl);
     }
 
-    HttpResponse request(const std::string& method, const std::string& path,
+    HttpResponse request(const std::string& /*method*/, const std::string& path,
                          const std::vector<std::pair<std::string, std::string>>& params = {},
                          bool include_auth = true) {
         std::string url = base_url + path;
