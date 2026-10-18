@@ -18,6 +18,8 @@ namespace plateapi {
 static const std::set<std::string> VALID_STATES = {
     "NSW", "VIC", "QLD", "SA", "WA", "TAS", "NT", "ACT",
 };
+static const std::set<std::string> VALID_VEHICLE_TYPES = {"car", "motorcycle"};
+static const std::string USER_AGENT = std::string("plateapi-cpp/") + VERSION;
 
 static std::string url_encode(CURL* curl, const std::string& value) {
     char* encoded = curl_easy_escape(curl, value.c_str(),
@@ -29,8 +31,16 @@ static std::string url_encode(CURL* curl, const std::string& value) {
 }
 
 static std::string to_upper(std::string s) {
-    std::transform(s.begin(), s.end(), s.begin(),
-                   [](unsigned char c) { return std::toupper(c); });
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+        return static_cast<char>(std::toupper(c));
+    });
+    return s;
+}
+
+static std::string to_lower(std::string s) {
+    std::transform(s.begin(), s.end(), s.begin(), [](unsigned char c) {
+        return static_cast<char>(std::tolower(c));
+    });
     return s;
 }
 
@@ -41,10 +51,30 @@ static std::string trim(const std::string& s) {
     return s.substr(start, end - start + 1);
 }
 
+static bool starts_with(const std::string& s, const std::string& prefix) {
+    return s.size() >= prefix.size() && s.compare(0, prefix.size(), prefix) == 0;
+}
+
 static double backoff_delay(int attempt) {
     static thread_local std::mt19937 rng(std::random_device{}());
     std::uniform_real_distribution<double> jitter(0.0, 0.5);
     return 1.0 * std::pow(2.0, attempt) + jitter(rng);
+}
+
+static void sleep_seconds(double seconds) {
+    if (seconds > 0)
+        std::this_thread::sleep_for(std::chrono::duration<double>(seconds));
+}
+
+static std::optional<double> parse_retry_after(const std::string& raw) {
+    if (raw.empty()) return std::nullopt;
+    try {
+        double value = std::stod(raw);
+        if (value < 0) return std::nullopt;
+        return value;
+    } catch (...) {
+        return std::nullopt;
+    }
 }
 
 template <typename T>
@@ -53,19 +83,30 @@ static std::optional<T> json_opt(const json& j, const std::string& key);
 template <>
 std::optional<std::string> json_opt<std::string>(const json& j,
                                                   const std::string& key) {
-    if (j.contains(key) && !j[key].is_null()) return j[key].get<std::string>();
+    if (j.is_object() && j.contains(key) && j[key].is_string())
+        return j[key].get<std::string>();
     return std::nullopt;
 }
 
 template <>
 std::optional<int> json_opt<int>(const json& j, const std::string& key) {
-    if (j.contains(key) && !j[key].is_null()) return j[key].get<int>();
+    if (j.is_object() && j.contains(key) && j[key].is_number())
+        return j[key].get<int>();
+    return std::nullopt;
+}
+
+template <>
+std::optional<long long> json_opt<long long>(const json& j,
+                                             const std::string& key) {
+    if (j.is_object() && j.contains(key) && j[key].is_number_integer())
+        return j[key].get<long long>();
     return std::nullopt;
 }
 
 template <>
 std::optional<double> json_opt<double>(const json& j, const std::string& key) {
-    if (j.contains(key) && !j[key].is_null()) return j[key].get<double>();
+    if (j.is_object() && j.contains(key) && j[key].is_number())
+        return j[key].get<double>();
     return std::nullopt;
 }
 
@@ -82,25 +123,64 @@ static Vehicle parse_vehicle(const json& j) {
     v.series = json_opt<std::string>(j, "series");
     v.description = json_opt<std::string>(j, "description");
     v.detailed_description = json_opt<std::string>(j, "detailed_description");
+    v.vehicle_id = json_opt<long long>(j, "vehicle_id");
     return v;
 }
 
-static RateLimit parse_rate_limit(const std::string& raw_limit,
-                                   const std::string& raw_remaining,
-                                   const std::string& raw_plan) {
-    RateLimit rl;
-    if (!raw_limit.empty() && raw_limit != "unlimited") {
-        try {
-            rl.limit = std::stoi(raw_limit);
-        } catch (...) {}
+static CascadeVehicle parse_cascade_vehicle(const json& j) {
+    CascadeVehicle v;
+    v.vehicle_id = json_opt<long long>(j, "vehicle_id");
+    v.select_text = json_opt<std::string>(j, "select_text");
+    v.description = json_opt<std::string>(j, "description");
+    v.long_description = json_opt<std::string>(j, "long_description");
+    v.raw = j.dump();
+    return v;
+}
+
+static VehicleRecord parse_record(const json& j) {
+    VehicleRecord r;
+    r.vehicle_id = json_opt<long long>(j, "vehicle_id");
+    r.vehicle_type = json_opt<std::string>(j, "vehicle_type");
+    r.make = json_opt<std::string>(j, "make");
+    r.model = json_opt<std::string>(j, "model");
+    r.year_range = json_opt<std::string>(j, "year_range");
+    r.lowest_year = json_opt<int>(j, "lowest_year");
+    r.highest_year = json_opt<int>(j, "highest_year");
+    if (j.is_object() && j.contains("years") && j["years"].is_array()) {
+        for (const auto& y : j["years"])
+            if (y.is_number()) r.years.push_back(y.get<int>());
     }
-    if (!raw_remaining.empty() && raw_remaining != "unlimited") {
-        try {
-            rl.remaining = std::stoi(raw_remaining);
-        } catch (...) {}
+    r.description = json_opt<std::string>(j, "description");
+    r.long_description = json_opt<std::string>(j, "long_description");
+    r.series = json_opt<std::string>(j, "series");
+    r.engine = json_opt<std::string>(j, "engine");
+    r.variant = json_opt<std::string>(j, "variant");
+    r.body = json_opt<std::string>(j, "body");
+    r.body_size = json_opt<std::string>(j, "body_size");
+    r.doors = json_opt<int>(j, "doors");
+    r.drive = json_opt<std::string>(j, "drive");
+    r.transmission = json_opt<std::string>(j, "transmission");
+    r.detail = json_opt<std::string>(j, "detail");
+    r.raw = j.is_null() ? "{}" : j.dump();
+    return r;
+}
+
+static std::optional<int> header_int(const std::string& raw) {
+    if (raw.empty() || raw == "unlimited") return std::nullopt;
+    try {
+        return std::stoi(raw);
+    } catch (...) {
+        return std::nullopt;
     }
-    if (!raw_plan.empty()) rl.plan = raw_plan;
-    return rl;
+}
+
+static std::optional<long long> header_llong(const std::string& raw) {
+    if (raw.empty() || raw == "unlimited") return std::nullopt;
+    try {
+        return std::stoll(raw);
+    } catch (...) {
+        return std::nullopt;
+    }
 }
 
 struct HttpResponse {
@@ -109,7 +189,18 @@ struct HttpResponse {
     std::string header_ratelimit_limit;
     std::string header_ratelimit_remaining;
     std::string header_ratelimit_plan;
+    std::string header_topup_remaining;
     std::string header_retry_after;
+    std::string header_request_id;
+
+    RateLimit rate_limit() const {
+        RateLimit rl;
+        rl.limit = header_int(header_ratelimit_limit);
+        rl.remaining = header_int(header_ratelimit_remaining);
+        if (!header_ratelimit_plan.empty()) rl.plan = header_ratelimit_plan;
+        rl.topup_remaining = header_llong(header_topup_remaining);
+        return rl;
+    }
 };
 
 static size_t write_callback(char* ptr, size_t size, size_t nmemb,
@@ -129,24 +220,46 @@ static size_t header_callback(char* buffer, size_t size, size_t nitems,
     auto colon = line.find(':');
     if (colon == std::string::npos) return total;
 
-    std::string name = line.substr(0, colon);
+    std::string name = to_lower(line.substr(0, colon));
     std::string value = trim(line.substr(colon + 1));
 
-    std::string lower_name;
-    lower_name.reserve(name.size());
-    for (char c : name)
-        lower_name.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-
-    if (lower_name == "x-ratelimit-limit")
+    if (name == "x-ratelimit-limit")
         resp->header_ratelimit_limit = value;
-    else if (lower_name == "x-ratelimit-remaining")
+    else if (name == "x-ratelimit-remaining")
         resp->header_ratelimit_remaining = value;
-    else if (lower_name == "x-ratelimit-plan")
+    else if (name == "x-ratelimit-plan")
         resp->header_ratelimit_plan = value;
-    else if (lower_name == "retry-after")
+    else if (name == "x-topup-remaining")
+        resp->header_topup_remaining = value;
+    else if (name == "retry-after")
         resp->header_retry_after = value;
+    else if (name == "x-request-id")
+        resp->header_request_id = value;
 
     return total;
+}
+
+static json parse_json(const std::string& text) {
+    try {
+        return json::parse(text);
+    } catch (...) {
+        return json();
+    }
+}
+
+static std::string error_message(const json& body, long status) {
+    for (const char* key : {"detail", "error"}) {
+        auto value = json_opt<std::string>(body, key);
+        if (value && !value->empty()) return *value;
+    }
+    return "Request failed (HTTP " + std::to_string(status) + ")";
+}
+
+static bool is_quota_exceeded(const json& body) {
+    if (json_opt<std::string>(body, "code") == std::optional<std::string>("quota_exceeded"))
+        return true;
+    auto detail = json_opt<std::string>(body, "detail");
+    return detail && starts_with(to_lower(*detail), "monthly quota exceeded");
 }
 
 struct PlateAPI::Impl {
@@ -154,6 +267,7 @@ struct PlateAPI::Impl {
     std::string base_url;
     long timeout_seconds;
     int max_retries;
+    std::optional<double> max_wait;
     CURL* curl;
 
     Impl(const std::string& key, const ClientOptions& opts)
@@ -161,7 +275,9 @@ struct PlateAPI::Impl {
           base_url(opts.base_url),
           timeout_seconds(opts.timeout_seconds),
           max_retries(opts.max_retries),
+          max_wait(opts.max_wait_seconds),
           curl(nullptr) {
+        if (key.empty()) throw std::invalid_argument("api_key must be a non-empty string");
         while (!base_url.empty() && base_url.back() == '/')
             base_url.pop_back();
         curl = curl_easy_init();
@@ -172,9 +288,14 @@ struct PlateAPI::Impl {
         if (curl) curl_easy_cleanup(curl);
     }
 
-    HttpResponse request(const std::string& /*method*/, const std::string& path,
+    bool can_wait(double seconds) const {
+        return !max_wait.has_value() || seconds <= *max_wait;
+    }
+
+    HttpResponse request(const std::string& path,
                          const std::vector<std::pair<std::string, std::string>>& params = {},
-                         bool include_auth = true) {
+                         bool include_auth = true,
+                         std::optional<int> retries_override = std::nullopt) {
         std::string url = base_url + path;
         if (!params.empty()) {
             url += "?";
@@ -184,10 +305,9 @@ struct PlateAPI::Impl {
                        url_encode(curl, params[i].second);
             }
         }
+        const int retries = retries_override.value_or(max_retries);
 
-        PlateAPIError last_error("Request failed");
-
-        for (int attempt = 0; attempt <= max_retries; ++attempt) {
+        for (int attempt = 0;; ++attempt) {
             curl_easy_reset(curl);
 
             HttpResponse resp;
@@ -200,6 +320,7 @@ struct PlateAPI::Impl {
             curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, header_callback);
             curl_easy_setopt(curl, CURLOPT_HEADERDATA, &resp);
             curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
+            curl_easy_setopt(curl, CURLOPT_USERAGENT, USER_AGENT.c_str());
 
             struct curl_slist* headers = nullptr;
             headers = curl_slist_append(headers, "Accept: application/json");
@@ -213,97 +334,63 @@ struct PlateAPI::Impl {
             curl_slist_free_all(headers);
 
             if (res != CURLE_OK) {
-                if (res == CURLE_OPERATION_TIMEDOUT)
-                    last_error = PlateAPIError("Request timed out");
-                else
-                    last_error = PlateAPIError(
-                        std::string("Connection failed: ") +
-                        curl_easy_strerror(res));
-
-                if (attempt < max_retries) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(
-                        static_cast<int>(backoff_delay(attempt) * 1000)));
+                std::string message = res == CURLE_OPERATION_TIMEDOUT
+                    ? std::string("Request timed out")
+                    : std::string("Connection failed: ") + curl_easy_strerror(res);
+                if (attempt < retries) {
+                    sleep_seconds(backoff_delay(attempt));
                     continue;
                 }
-                throw last_error;
+                throw PlateAPIError(message);
             }
 
             curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &resp.status_code);
             resp.body = std::move(body_buf);
 
-            if (resp.status_code == 401) {
-                throw AuthenticationError();
-            }
+            if (resp.status_code < 400) return resp;
 
-            if (resp.status_code == 429) {
-                json body;
-                try { body = json::parse(resp.body); } catch (...) {}
-                std::string code_str;
-                if (body.contains("code") && body["code"].is_string())
-                    code_str = body["code"].get<std::string>();
+            const json body = parse_json(resp.body);
+            const std::string message = error_message(body, resp.status_code);
+            const std::optional<std::string> code = json_opt<std::string>(body, "code");
+            std::optional<std::string> request_id = json_opt<std::string>(body, "request_id");
+            if (!request_id && !resp.header_request_id.empty())
+                request_id = resp.header_request_id;
+            const std::optional<double> retry_after = parse_retry_after(resp.header_retry_after);
+            const int status = static_cast<int>(resp.status_code);
 
-                if (code_str == "quota_exceeded") {
-                    throw QuotaExceededError();
-                }
-
-                if (attempt < max_retries) {
-                    double wait = backoff_delay(attempt);
-                    if (!resp.header_retry_after.empty()) {
-                        try { wait = std::stod(resp.header_retry_after); }
-                        catch (...) {}
-                    }
-                    std::this_thread::sleep_for(std::chrono::milliseconds(
-                        static_cast<int>(wait * 1000)));
+            if (status == 429) {
+                if (is_quota_exceeded(body))
+                    throw QuotaExceededError(message, retry_after, request_id);
+                const double wait = retry_after ? *retry_after : backoff_delay(attempt);
+                if (attempt < retries && can_wait(wait)) {
+                    sleep_seconds(wait);
                     continue;
                 }
-
-                std::optional<double> retry_after;
-                if (!resp.header_retry_after.empty()) {
-                    try { retry_after = std::stod(resp.header_retry_after); }
-                    catch (...) {}
-                }
-                throw RateLimitError("Rate limit exceeded", retry_after);
+                throw RateLimitError(message, retry_after, request_id, code);
             }
 
-            if (resp.status_code >= 500) {
-                if (attempt < max_retries) {
-                    double wait = backoff_delay(attempt);
-                    if (!resp.header_retry_after.empty()) {
-                        try { wait = std::stod(resp.header_retry_after); }
-                        catch (...) {}
-                    }
-                    std::this_thread::sleep_for(std::chrono::milliseconds(
-                        static_cast<int>(wait * 1000)));
+            if (status >= 500) {
+                const double wait = retry_after ? *retry_after : backoff_delay(attempt);
+                if (attempt < retries && can_wait(wait)) {
+                    sleep_seconds(wait);
                     continue;
                 }
-
-                std::optional<double> retry_after;
-                if (!resp.header_retry_after.empty()) {
-                    try { retry_after = std::stod(resp.header_retry_after); }
-                    catch (...) {}
-                }
-                throw ServerError(
-                    "Server error (" + std::to_string(resp.status_code) + ")",
-                    static_cast<int>(resp.status_code), retry_after);
+                throw ServerError(message, status, retry_after, code, request_id);
             }
 
-            if (resp.status_code >= 400) {
-                std::string message = "Request failed";
-                try {
-                    auto body = json::parse(resp.body);
-                    if (body.contains("detail") && body["detail"].is_string())
-                        message = body["detail"].get<std::string>();
-                    else if (body.contains("error") && body["error"].is_string())
-                        message = body["error"].get<std::string>();
-                } catch (...) {}
-                throw PlateAPIError(message,
-                                    static_cast<int>(resp.status_code));
+            switch (status) {
+                case 400:
+                    throw BadRequestError(message, request_id, code);
+                case 401:
+                    throw AuthenticationError(message, request_id, code);
+                case 403:
+                    throw PermissionDeniedError(message, request_id, code);
+                case 404:
+                    throw NotFoundError(message, request_id, code.value_or("not_found"));
+                default:
+                    throw PlateAPIError(message, status, code, request_id);
             }
-
-            return resp;
         }
-
-        throw last_error;
     }
 };
 
@@ -332,8 +419,21 @@ LookupResult PlateAPI::lookup(const std::string& plate,
         {"plate", p}, {"state", s}};
     if (detailed) params.emplace_back("detailed", "true");
 
-    auto resp = impl_->request("GET", "/api/v1/lookup", params);
-    auto body = json::parse(resp.body);
+    HttpResponse resp;
+    json body;
+    for (int attempt = 0;; ++attempt) {
+        resp = impl_->request("/api/v1/lookup", params);
+        body = parse_json(resp.body);
+        // internal_error is a 200 that is not billed; one more try usually succeeds.
+        if (body.is_object() && body.value("success", true) == false &&
+            json_opt<std::string>(body, "code") == std::optional<std::string>("internal_error") &&
+            attempt < impl_->max_retries) {
+            sleep_seconds(backoff_delay(attempt));
+            continue;
+        }
+        break;
+    }
+    if (!body.is_object()) body = json::object();
 
     LookupResult result;
     result.success = body.value("success", false);
@@ -342,7 +442,10 @@ LookupResult PlateAPI::lookup(const std::string& plate,
     result.sandbox = body.value("sandbox", false);
     result.code = json_opt<std::string>(body, "code");
     result.error = json_opt<std::string>(body, "error");
+    result.match = json_opt<std::string>(body, "match");
     result.request_id = json_opt<std::string>(body, "request_id");
+    if (!result.request_id && !resp.header_request_id.empty())
+        result.request_id = resp.header_request_id;
 
     if (body.contains("vehicle") && body["vehicle"].is_object()) {
         result.vehicle = parse_vehicle(body["vehicle"]);
@@ -356,14 +459,19 @@ LookupResult PlateAPI::lookup(const std::string& plate,
         }
     }
 
-    result.rate_limit = parse_rate_limit(resp.header_ratelimit_limit,
-                                          resp.header_ratelimit_remaining,
-                                          resp.header_ratelimit_plan);
+    result.rate_limit = resp.rate_limit();
     return result;
 }
 
 VehiclesResult PlateAPI::vehicles(const VehiclesOptions& options) {
     std::vector<std::pair<std::string, std::string>> params;
+    if (options.vehicle_type.has_value()) {
+        if (VALID_VEHICLE_TYPES.find(*options.vehicle_type) == VALID_VEHICLE_TYPES.end()) {
+            throw std::invalid_argument("Invalid vehicle_type '" + *options.vehicle_type +
+                                        "'. Must be one of: car, motorcycle");
+        }
+        params.emplace_back("type", *options.vehicle_type);
+    }
     if (options.make.has_value()) params.emplace_back("make", *options.make);
     if (options.model.has_value()) params.emplace_back("model", *options.model);
     if (options.year.has_value())
@@ -375,8 +483,9 @@ VehiclesResult PlateAPI::vehicles(const VehiclesOptions& options) {
     if (options.variant.has_value())
         params.emplace_back("variant", *options.variant);
 
-    auto resp = impl_->request("GET", "/api/v1/vehicles", params);
-    auto body = json::parse(resp.body);
+    auto resp = impl_->request("/api/v1/vehicles", params);
+    json body = parse_json(resp.body);
+    if (!body.is_object()) body = json::object();
 
     VehiclesResult result;
     result.success = body.value("success", false);
@@ -384,15 +493,18 @@ VehiclesResult PlateAPI::vehicles(const VehiclesOptions& options) {
     result.duration_ms = json_opt<double>(body, "duration_ms");
 
     if (body.contains("data") && body["data"].is_array() &&
-        !body["data"].empty()) {
+        !body["data"].empty() && body["data"][0].is_object()) {
         const auto& first = body["data"][0];
         result.type = json_opt<std::string>(first, "type");
         if (first.contains("data") && first["data"].is_array()) {
             for (const auto& item : first["data"]) {
-                if (item.is_string())
+                if (item.is_string()) {
                     result.data.push_back(item.get<std::string>());
-                else
+                } else {
                     result.data.push_back(item.dump());
+                    if (item.is_object())
+                        result.vehicles.push_back(parse_cascade_vehicle(item));
+                }
             }
         }
     }
@@ -400,9 +512,121 @@ VehiclesResult PlateAPI::vehicles(const VehiclesOptions& options) {
     return result;
 }
 
+VehicleRecord PlateAPI::vehicle_by_id(long long vehicle_id) {
+    if (vehicle_id < 0)
+        throw std::invalid_argument("vehicle_id must be a non-negative integer");
+    auto resp = impl_->request("/api/v1/vehicles/" + std::to_string(vehicle_id));
+    json body = parse_json(resp.body);
+    json vehicle = body.is_object() && body.contains("vehicle") ? body["vehicle"] : json();
+    return parse_record(vehicle);
+}
+
+void PlateAPI::walk_vehicles(const std::string& make, const std::string& model,
+                             const WalkOptions& options,
+                             const std::function<bool(const WalkedVehicle&)>& fn) {
+    if (trim(make).empty()) throw std::invalid_argument("make must be a non-empty string");
+    if (trim(model).empty()) throw std::invalid_argument("model must be a non-empty string");
+    if (options.year_from && options.year_to && *options.year_from > *options.year_to)
+        throw std::invalid_argument("year_from must not be greater than year_to");
+    if (options.delay_ms < 0) throw std::invalid_argument("delay_ms must not be negative");
+    if (options.vehicle_type &&
+        VALID_VEHICLE_TYPES.find(*options.vehicle_type) == VALID_VEHICLE_TYPES.end())
+        throw std::invalid_argument("Invalid vehicle_type '" + *options.vehicle_type +
+                                    "'. Must be one of: car, motorcycle");
+    if (!fn) throw std::invalid_argument("fn must not be empty");
+
+    std::set<WalkKey> local_seen;
+    std::set<WalkKey>& seen = options.known ? *options.known : local_seen;
+    const std::string needle = options.engine_contains ? to_upper(*options.engine_contains) : "";
+    const std::string vehicle_type = options.vehicle_type.value_or("car");
+
+    auto fetch = [this, &options](VehiclesOptions o) {
+        o.vehicle_type = options.vehicle_type;
+        VehiclesResult r = vehicles(o);
+        if (options.delay_ms > 0)
+            std::this_thread::sleep_for(std::chrono::milliseconds(options.delay_ms));
+        return r;
+    };
+
+    std::vector<std::string> models;
+    if (options.trims) {
+        VehiclesOptions mo;
+        mo.make = make;
+        for (const auto& m : fetch(mo).data)
+            if (m == model || starts_with(m, model + " ")) models.push_back(m);
+    } else {
+        models.push_back(model);
+    }
+
+    for (const auto& model_name : models) {
+        VehiclesOptions yo;
+        yo.make = make;
+        yo.model = model_name;
+        for (const auto& year_text : fetch(yo).data) {
+            int year = 0;
+            try {
+                size_t idx = 0;
+                year = std::stoi(year_text, &idx);
+                if (idx != year_text.size()) continue;
+            } catch (...) {
+                continue;
+            }
+            if (options.year_from && year < *options.year_from) continue;
+            if (options.year_to && year > *options.year_to) continue;
+
+            VehiclesOptions so = yo;
+            so.year = year;
+            for (const auto& series : fetch(so).data) {
+                VehiclesOptions eo = so;
+                eo.series = series;
+                for (const auto& engine : fetch(eo).data) {
+                    if (!needle.empty() && to_upper(engine).find(needle) == std::string::npos)
+                        continue;
+                    VehiclesOptions vo = eo;
+                    vo.engine = engine;
+                    for (const auto& variant : fetch(vo).data) {
+                        VehiclesOptions ro = vo;
+                        ro.variant = variant;
+                        for (const auto& record : fetch(ro).vehicles) {
+                            if (!record.vehicle_id) continue;
+                            WalkKey key{*record.vehicle_id, options.per_year ? year : 0};
+                            if (!seen.insert(key).second) continue;
+                            WalkedVehicle v;
+                            v.vehicle_id = *record.vehicle_id;
+                            v.make = make;
+                            v.model = model_name;
+                            v.year = year;
+                            v.series = series;
+                            v.engine = engine;
+                            v.variant = record.select_text.value_or(variant);
+                            v.description = record.description;
+                            v.long_description = record.long_description;
+                            v.vehicle_type = vehicle_type;
+                            v.raw = record;
+                            if (!fn(v)) return;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+std::vector<WalkedVehicle> PlateAPI::walk_vehicles(const std::string& make,
+                                                   const std::string& model,
+                                                   const WalkOptions& options) {
+    std::vector<WalkedVehicle> out;
+    walk_vehicles(make, model, options, [&out](const WalkedVehicle& v) {
+        out.push_back(v);
+        return true;
+    });
+    return out;
+}
+
 Usage PlateAPI::usage() {
-    auto resp = impl_->request("GET", "/api/v1/keys/usage");
-    auto body = json::parse(resp.body);
+    auto resp = impl_->request("/api/v1/keys/usage");
+    json body = parse_json(resp.body);
+    if (!body.is_object()) body = json::object();
 
     Usage u;
     u.email = json_opt<std::string>(body, "email");
@@ -433,8 +657,9 @@ LogsResult PlateAPI::logs(const LogsOptions& options) {
     if (options.success.has_value())
         params.emplace_back("success", *options.success ? "true" : "false");
 
-    auto resp = impl_->request("GET", "/api/v1/keys/logs", params);
-    auto body = json::parse(resp.body);
+    auto resp = impl_->request("/api/v1/keys/logs", params);
+    json body = parse_json(resp.body);
+    if (!body.is_object()) body = json::object();
 
     LogsResult result;
     result.count = body.value("count", 0);
@@ -444,6 +669,7 @@ LogsResult PlateAPI::logs(const LogsOptions& options) {
 
     if (body.contains("logs") && body["logs"].is_array()) {
         for (const auto& entry : body["logs"]) {
+            if (!entry.is_object()) continue;
             LogEntry e;
             e.plate = json_opt<std::string>(entry, "plate");
             e.state = json_opt<std::string>(entry, "state");
@@ -464,8 +690,9 @@ LogsResult PlateAPI::logs(const LogsOptions& options) {
 }
 
 HealthStatus PlateAPI::health() {
-    auto resp = impl_->request("GET", "/api/v1/health", {}, false);
-    auto body = json::parse(resp.body);
+    auto resp = impl_->request("/api/v1/health", {}, false, 0);
+    json body = parse_json(resp.body);
+    if (!body.is_object()) body = json::object();
 
     HealthStatus hs;
     hs.status = body.value("status", "unknown");

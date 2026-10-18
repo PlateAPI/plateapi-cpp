@@ -1,8 +1,11 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
+#include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace plateapi {
@@ -19,12 +22,16 @@ struct Vehicle {
     std::optional<std::string> series;
     std::optional<std::string> description;
     std::optional<std::string> detailed_description;
+    // PlateAPI's stable ID for this exact variant. Empty when the variant is not certain.
+    std::optional<long long> vehicle_id;
 };
 
 struct RateLimit {
     std::optional<int> limit;
     std::optional<int> remaining;
     std::optional<std::string> plan;
+    // Remaining top-up credits, only while they are being consumed.
+    std::optional<long long> topup_remaining;
 };
 
 struct LookupResult {
@@ -38,14 +45,51 @@ struct LookupResult {
     std::optional<std::string> error;
     std::optional<std::string> request_id;
     RateLimit rate_limit;
+    // "exact", "multiple" or "ambiguous"; empty when not found.
+    std::optional<std::string> match;
+
+    // Every non-null vehicle_id, the primary vehicle first then the alternatives, without
+    // duplicates. Empty when nothing was found.
+    std::vector<long long> candidate_ids() const {
+        std::vector<long long> ids;
+        auto add = [&ids](const Vehicle& v) {
+            if (v.vehicle_id && std::find(ids.begin(), ids.end(), *v.vehicle_id) == ids.end())
+                ids.push_back(*v.vehicle_id);
+        };
+        if (vehicle) add(*vehicle);
+        for (const auto& alt : alternatives) add(alt);
+        return ids;
+    }
+};
+
+// One record at the vehicle level of the cascade.
+struct CascadeVehicle {
+    std::optional<long long> vehicle_id;
+    std::optional<std::string> select_text;
+    std::optional<std::string> description;
+    std::optional<std::string> long_description;
+    // The record as JSON text, exactly as returned.
+    std::string raw;
 };
 
 struct VehiclesResult {
     bool success = false;
     std::optional<std::string> type;
+    // Each value as text: names at most levels, years as digits, and the JSON of each record
+    // at the vehicle level (see vehicles for the parsed form).
     std::vector<std::string> data;
     int total = 0;
     std::optional<double> duration_ms;
+    // Parsed records at the vehicle level; empty at other levels.
+    std::vector<CascadeVehicle> vehicles;
+
+    // vehicle_id of each record at the vehicle level; empty at other levels.
+    std::vector<long long> vehicle_ids() const {
+        std::vector<long long> ids;
+        for (const auto& v : vehicles)
+            if (v.vehicle_id) ids.push_back(*v.vehicle_id);
+        return ids;
+    }
 };
 
 struct VehiclesOptions {
@@ -55,6 +99,70 @@ struct VehiclesOptions {
     std::optional<std::string> series;
     std::optional<std::string> engine;
     std::optional<std::string> variant;
+    // "car" (default) or "motorcycle".
+    std::optional<std::string> vehicle_type;
+};
+
+// One vehicle from GET /api/v1/vehicles/{vehicle_id}.
+struct VehicleRecord {
+    std::optional<long long> vehicle_id;
+    std::optional<std::string> vehicle_type;
+    std::optional<std::string> make;
+    std::optional<std::string> model;
+    std::optional<std::string> year_range;
+    std::optional<int> lowest_year;
+    std::optional<int> highest_year;
+    std::vector<int> years;
+    std::optional<std::string> description;
+    std::optional<std::string> long_description;
+    std::optional<std::string> series;
+    std::optional<std::string> engine;
+    std::optional<std::string> variant;
+    std::optional<std::string> body;
+    std::optional<std::string> body_size;
+    std::optional<int> doors;
+    std::optional<std::string> drive;
+    std::optional<std::string> transmission;
+    // "full" or "basic".
+    std::optional<std::string> detail;
+    // The vehicle object as JSON text, exactly as returned.
+    std::string raw;
+};
+
+// Identifies a walked vehicle in WalkOptions::known: {vehicle_id, year}; year is 0 unless
+// per_year is set.
+using WalkKey = std::pair<long long, int>;
+
+struct WalkOptions {
+    // Also walk every model name starting with model + " ". Default true.
+    bool trims = true;
+    std::optional<int> year_from;
+    std::optional<int> year_to;
+    // Only engines whose name contains this text (case-insensitive).
+    std::optional<std::string> engine_contains;
+    // "motorcycle" for the motorcycle cascade.
+    std::optional<std::string> vehicle_type;
+    // One result per vehicle per model year instead of one per vehicle.
+    bool per_year = false;
+    // Vehicles already handled; they are not delivered again and the set is updated in place,
+    // so an interrupted walk can be resumed. Optional.
+    std::set<WalkKey>* known = nullptr;
+    // Milliseconds to pause after each request. Default 150.
+    int delay_ms = 150;
+};
+
+struct WalkedVehicle {
+    long long vehicle_id = 0;
+    std::string make;
+    std::string model;
+    int year = 0;
+    std::string series;
+    std::string engine;
+    std::string variant;
+    std::optional<std::string> description;
+    std::optional<std::string> long_description;
+    std::string vehicle_type;
+    CascadeVehicle raw;
 };
 
 struct Usage {
@@ -114,6 +222,8 @@ struct ClientOptions {
     std::string base_url = "https://api.plateapi.com.au";
     long timeout_seconds = 30;
     int max_retries = 3;
+    // Longest Retry-After (seconds) the SDK will sleep. Default 60; nullopt waits any length.
+    std::optional<double> max_wait_seconds = 60.0;
 };
 
 }  // namespace plateapi
