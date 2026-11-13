@@ -32,7 +32,7 @@ private:
     std::optional<std::string> request_id_;
 };
 
-// HTTP 400: invalid plate, state, cascade value or vehicle ID.
+// HTTP 400: invalid plate, state, cascade value, vehicle ID or changes feed parameter.
 class BadRequestError : public PlateAPIError {
 public:
     explicit BadRequestError(const std::string& message = "Bad request",

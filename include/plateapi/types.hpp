@@ -165,6 +165,54 @@ struct WalkedVehicle {
     CascadeVehicle raw;
 };
 
+// One entry of the changes feed (GET /api/v1/vehicles/changes): a vehicle ID plus a slim
+// summary. For "merged", vehicle_id is the retired duplicate and merged_into the ID it now
+// resolves to (the summary describes merged_into).
+struct VehicleChange {
+    std::optional<long long> vehicle_id;
+    // "added", "updated" or "merged".
+    std::optional<std::string> change;
+    // When it happened, UTC, e.g. "2026-11-18T03:12:44.120318Z".
+    std::optional<std::string> changed_at;
+    // Model years that are new; empty for "merged" and when only the record changed.
+    std::vector<int> new_years;
+    std::optional<long long> merged_into;
+    std::optional<std::string> vehicle_type;
+    std::optional<std::string> make;
+    std::optional<std::string> model;
+    std::optional<std::string> year_range;
+    // "full" or "basic".
+    std::optional<std::string> detail;
+    // The change object as JSON text, exactly as returned.
+    std::string raw;
+};
+
+// A page of the changes feed (or, from all_vehicle_changes(), the whole window). Store until
+// and pass it as since on the next sync.
+struct VehicleChangesResult {
+    bool success = false;
+    std::optional<std::string> since;
+    std::optional<std::string> until;
+    std::optional<std::string> type;
+    int count = 0;
+    std::vector<VehicleChange> changes;
+    bool has_more = false;
+    std::optional<std::string> next_cursor;
+    std::optional<double> duration_ms;
+};
+
+struct VehicleChangesOptions {
+    // ISO 8601 date or date-time ("2026-11-01", "2026-11-01T00:00:00Z"; no offset = UTC).
+    // Required unless cursor is given.
+    std::optional<std::string> since;
+    // "car" (default) or "motorcycle".
+    std::optional<std::string> vehicle_type;
+    // next_cursor of the previous page. Ignored by all_vehicle_changes().
+    std::optional<std::string> cursor;
+    // Changes per page, 1 to 100 (the API's default is 100).
+    std::optional<int> limit;
+};
+
 struct Usage {
     std::optional<std::string> email;
     std::optional<std::string> plan;

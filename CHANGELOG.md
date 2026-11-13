@@ -1,5 +1,25 @@
 # Changelog
 
+## 0.3.0 -- 2026-11-13
+
+Every 0.2.0 program keeps working. New types and methods only.
+
+### Added
+
+- `PlateAPI::vehicle_changes(options)` -> `VehicleChangesResult`: one page of
+  `GET /api/v1/vehicles/changes` (vehicles added, updated or merged since a date).
+  `VehicleChangesOptions` has `since`, `vehicle_type`, `cursor` and `limit` (1 to 100); `since`
+  or `cursor` is required.
+- `PlateAPI::all_vehicle_changes(options)`: follows `next_cursor` to the last page and returns the
+  whole window as one result (every change in order, `count` the total, `duration_ms` summed).
+  Throws `PlateAPIError` instead of looping when the API says `has_more` without a new cursor.
+- `VehicleChange` (`vehicle_id`, `change`, `changed_at`, `new_years`, `merged_into`,
+  `vehicle_type`, `make`, `model`, `year_range`, `detail`, `raw`) and `VehicleChangesResult`
+  (`success`, `since`, `until`, `type`, `count`, `changes`, `has_more`, `next_cursor`,
+  `duration_ms`).
+- README section "Keeping vehicle IDs current".
+- `plateapi::VERSION` and the `User-Agent` are `0.3.0`.
+
 ## 0.2.0 -- 2026-10-18
 
 Every 0.1.0 program keeps working. New members and methods only (appended, so designated

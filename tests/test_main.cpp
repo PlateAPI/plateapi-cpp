@@ -799,6 +799,267 @@ static void test_walk_errors_stop_and_validation() {
     }
 }
 
+// ---- changes feed ----
+
+static const json UPDATED = {
+    {"vehicle_id", 1611220}, {"change", "updated"}, {"changed_at", "2026-11-18T03:12:44.120318Z"},
+    {"new_years", {2027}}, {"merged_into", nullptr}, {"vehicle_type", "car"}, {"make", "TOYOTA"},
+    {"model", "HILUX SR"}, {"year_range", "2020-ON"}, {"detail", "full"}};
+static const json MERGED = {
+    {"vehicle_id", 5000001}, {"change", "merged"}, {"changed_at", "2026-11-18T04:00:00.000001Z"},
+    {"new_years", json::array()}, {"merged_into", 1611220}, {"vehicle_type", "car"}, {"make", "TOYOTA"},
+    {"model", "HILUX SR"}, {"year_range", nullptr}, {"detail", "full"}};
+static const json ADDED = {
+    {"vehicle_id", 7000002}, {"change", "added"}, {"changed_at", "2026-11-19T01:00:00.000000Z"},
+    {"merged_into", nullptr}, {"vehicle_type", "car"}, {"make", "KIA"}, {"model", "EV5"},
+    {"year_range", "2025-ON"}, {"detail", "basic"}};
+
+static FakeResponse changes_page(const json& changes, bool has_more = false, json next_cursor = nullptr,
+                                 double duration_ms = 2.0, const std::string& type = "car") {
+    return ok(json{{"success", true}, {"since", "2026-11-01T00:00:00.000000Z"},
+                   {"until", "2026-12-01T05:58:00.000000Z"}, {"type", type}, {"count", changes.size()},
+                   {"changes", changes}, {"has_more", has_more}, {"next_cursor", std::move(next_cursor)},
+                   {"duration_ms", duration_ms}});
+}
+
+static std::vector<long long> change_ids(const VehicleChangesResult& r) {
+    std::vector<long long> out;
+    for (const auto& c : r.changes) out.push_back(c.vehicle_id.value_or(0));
+    return out;
+}
+
+static void test_changes_params_and_fields() {
+    FakeServer srv({changes_page(json::array({UPDATED, MERGED}), true, "c1")});
+    auto c = make_client(srv);
+    VehicleChangesOptions o;
+    o.since = "2026-11-01";
+    o.vehicle_type = "car";
+    o.limit = 2;
+    auto r = c.vehicle_changes(o);
+    auto call = srv.calls().at(0);
+    CHECK_EQ(call.path, "/api/v1/vehicles/changes");
+    CHECK((call.params == std::map<std::string, std::string>{{"since", "2026-11-01"}, {"type", "car"}, {"limit", "2"}}));
+    CHECK_EQ(call.header("x-api-key"), "pk_live_test");
+    CHECK_EQ(call.header("user-agent"), "plateapi-cpp/0.3.0");
+    CHECK_EQ(std::string(VERSION), "0.3.0");
+    CHECK(r.success);
+    CHECK_EQ(r.since.value_or(""), "2026-11-01T00:00:00.000000Z");
+    CHECK_EQ(r.until.value_or(""), "2026-12-01T05:58:00.000000Z");
+    CHECK_EQ(r.type.value_or(""), "car");
+    CHECK_EQ(r.count, 2);
+    CHECK(r.has_more);
+    CHECK_EQ(r.next_cursor.value_or(""), "c1");
+    CHECK_EQ(r.duration_ms.value_or(0), 2.0);
+    CHECK_EQ(r.changes.size(), 2u);
+    const auto& first = r.changes.at(0);
+    CHECK_EQ(first.vehicle_id.value_or(0), 1611220);
+    CHECK_EQ(first.change.value_or(""), "updated");
+    CHECK_EQ(first.changed_at.value_or(""), "2026-11-18T03:12:44.120318Z");
+    CHECK(first.new_years == std::vector<int>{2027});
+    CHECK(!first.merged_into.has_value());
+    CHECK_EQ(first.vehicle_type.value_or(""), "car");
+    CHECK_EQ(first.make.value_or(""), "TOYOTA");
+    CHECK_EQ(first.model.value_or(""), "HILUX SR");
+    CHECK_EQ(first.year_range.value_or(""), "2020-ON");
+    CHECK_EQ(first.detail.value_or(""), "full");
+    CHECK(json::parse(first.raw) == UPDATED);
+    const auto& second = r.changes.at(1);
+    CHECK_EQ(second.change.value_or(""), "merged");
+    CHECK_EQ(second.merged_into.value_or(0), 1611220);
+    CHECK(!second.year_range.has_value());
+    CHECK(second.new_years.empty());
+}
+
+static void test_changes_only_given_params_and_cursor() {
+    FakeServer srv({changes_page(json::array()), changes_page(json::array()),
+                    changes_page(json::array(), false, nullptr, 1.0, "motorcycle")});
+    auto c = make_client(srv);
+    VehicleChangesOptions since_only;
+    since_only.since = "2026-11-01T00:00:00Z";
+    c.vehicle_changes(since_only);
+    CHECK((srv.calls().at(0).params == std::map<std::string, std::string>{{"since", "2026-11-01T00:00:00Z"}}));
+
+    VehicleChangesOptions cursor_only;
+    cursor_only.cursor = "eyJ0Ijo+/x=&y";  // characters that need encoding arrive intact
+    c.vehicle_changes(cursor_only);
+    CHECK((srv.calls().at(1).params == std::map<std::string, std::string>{{"cursor", "eyJ0Ijo+/x=&y"}}));
+
+    VehicleChangesOptions bikes;
+    bikes.since = "2026-11-01";
+    bikes.vehicle_type = "motorcycle";
+    auto r = c.vehicle_changes(bikes);
+    CHECK((srv.calls().at(2).params == std::map<std::string, std::string>{{"since", "2026-11-01"}, {"type", "motorcycle"}}));
+    CHECK_EQ(r.type.value_or(""), "motorcycle");
+    CHECK(r.changes.empty());
+    CHECK_EQ(r.count, 0);
+    CHECK(!r.has_more);
+    CHECK(!r.next_cursor.has_value());
+}
+
+static void test_changes_missing_and_null_fields() {
+    FakeServer srv({changes_page(json::array({ADDED})),
+                    ok(json{{"success", true}, {"changes", json::array({json{{"vehicle_id", 1}, {"new_years", nullptr},
+                                                                            {"merged_into", nullptr}, {"make", nullptr}},
+                                                                       "junk"})},
+                            {"count", nullptr}, {"has_more", nullptr}, {"next_cursor", nullptr}, {"since", nullptr}}),
+                    ok(json())});
+    auto c = make_client(srv);
+    VehicleChangesOptions o;
+    o.since = "2026-11-01";
+    auto added = c.vehicle_changes(o).changes.at(0);
+    CHECK(added.new_years.empty());
+    CHECK_EQ(added.detail.value_or(""), "basic");
+    CHECK(!added.merged_into.has_value());
+    CHECK(json::parse(added.raw) == ADDED);
+
+    auto sparse = c.vehicle_changes(o);
+    CHECK(sparse.success);
+    CHECK_EQ(sparse.changes.size(), 1u);  // non-object entries are skipped
+    CHECK_EQ(sparse.count, 1);            // count falls back to the parsed changes
+    CHECK(!sparse.has_more);
+    CHECK(!sparse.since.has_value());
+    CHECK(!sparse.until.has_value());
+    CHECK(!sparse.duration_ms.has_value());
+    const auto& ch = sparse.changes.at(0);
+    CHECK_EQ(ch.vehicle_id.value_or(0), 1);
+    CHECK(ch.new_years.empty());
+    CHECK(!ch.merged_into.has_value());
+    CHECK(!ch.make.has_value());
+    CHECK(!ch.change.has_value());
+    CHECK(!ch.year_range.has_value());
+
+    auto empty = c.vehicle_changes(o);  // non-JSON body
+    CHECK(!empty.success);
+    CHECK(empty.changes.empty());
+    CHECK_EQ(empty.count, 0);
+    CHECK_EQ(srv.calls().size(), 3u);
+}
+
+static void test_changes_argument_errors_make_no_request() {
+    FakeServer srv({});
+    auto c = make_client(srv);
+    VehicleChangesOptions none;
+    VehicleChangesOptions bad_type;
+    bad_type.since = "2026-11-01";
+    bad_type.vehicle_type = "truck";
+    VehicleChangesOptions zero;
+    zero.since = "2026-11-01";
+    zero.limit = 0;
+    VehicleChangesOptions too_many;
+    too_many.since = "2026-11-01";
+    too_many.limit = 101;
+    VehicleChangesOptions cursor_no_since;  // all_vehicle_changes ignores cursor, so since is required
+    cursor_no_since.cursor = "c1";
+    CHECK_THROWS(c.vehicle_changes(none), std::invalid_argument);
+    CHECK_THROWS(c.vehicle_changes(bad_type), std::invalid_argument);
+    CHECK_THROWS(c.vehicle_changes(zero), std::invalid_argument);
+    CHECK_THROWS(c.vehicle_changes(too_many), std::invalid_argument);
+    CHECK_THROWS(c.all_vehicle_changes(none), std::invalid_argument);
+    CHECK_THROWS(c.all_vehicle_changes(cursor_no_since), std::invalid_argument);
+    CHECK_THROWS(c.all_vehicle_changes(bad_type), std::invalid_argument);
+    CHECK_THROWS(c.all_vehicle_changes(too_many), std::invalid_argument);
+    CHECK(srv.calls().empty());
+}
+
+static void test_changes_errors() {
+    const std::string message = "Invalid query parameters. since: must be 2026-10-20T00:00:00Z or later.";
+    FakeServer srv({res(400, json{{"detail", message}}, {{"X-Request-ID", "req_ch"}}),
+                    res(403, json{{"detail", "Vehicle database access requires Starter plan or above."}}),
+                    res(503, json{{"success", false}, {"code", "unavailable"}}, {{"Retry-After", "0"}}),
+                    changes_page(json::array({UPDATED}))});
+    auto c = make_client(srv);
+    VehicleChangesOptions o;
+    o.since = "2026-10-01";
+    bool caught = false;
+    try {
+        c.vehicle_changes(o);
+    } catch (const BadRequestError& e) {
+        caught = true;
+        CHECK_EQ(std::string(e.what()), message);
+        CHECK_EQ(e.status_code(), 400);
+        CHECK_EQ(e.request_id().value_or(""), "req_ch");
+    }
+    CHECK(caught);
+    o.since = "2026-11-01";
+    CHECK_THROWS(c.vehicle_changes(o), PermissionDeniedError);
+    CHECK_EQ(c.vehicle_changes(o).count, 1);  // 503 unavailable retried, then the page
+    CHECK_EQ(srv.calls().size(), 4u);
+}
+
+static void test_all_changes_follows_the_cursor() {
+    FakeServer srv({changes_page(json::array({UPDATED}), true, "c+1/=", 1.5),
+                    changes_page(json::array({MERGED, ADDED}), false, nullptr, 2.5)});
+    auto c = make_client(srv);
+    VehicleChangesOptions o;
+    o.since = "2026-11-01";
+    o.vehicle_type = "car";
+    o.limit = 1;
+    o.cursor = "ignored";
+    auto r = c.all_vehicle_changes(o);
+    auto calls = srv.calls();
+    CHECK_EQ(calls.size(), 2u);
+    CHECK((calls.at(0).params == std::map<std::string, std::string>{{"since", "2026-11-01"}, {"type", "car"}, {"limit", "1"}}));
+    CHECK((calls.at(1).params == std::map<std::string, std::string>{{"cursor", "c+1/="}, {"type", "car"}, {"limit", "1"}}));
+    CHECK_EQ(calls.at(1).path, "/api/v1/vehicles/changes");
+    CHECK(change_ids(r) == (std::vector<long long>{1611220, 5000001, 7000002}));
+    CHECK_EQ(r.count, 3);
+    CHECK(!r.has_more);
+    CHECK(!r.next_cursor.has_value());
+    CHECK_EQ(r.until.value_or(""), "2026-12-01T05:58:00.000000Z");
+    CHECK_EQ(r.since.value_or(""), "2026-11-01T00:00:00.000000Z");
+    CHECK_EQ(r.type.value_or(""), "car");
+    CHECK(r.success);
+    CHECK_EQ(r.duration_ms.value_or(0), 4.0);
+    CHECK_EQ(r.changes.at(1).merged_into.value_or(0), 1611220);
+}
+
+static void test_all_changes_single_page_and_guards() {
+    {
+        FakeServer srv({changes_page(json::array({UPDATED}))});
+        auto c = make_client(srv);
+        VehicleChangesOptions o;
+        o.since = "2026-11-01";
+        auto r = c.all_vehicle_changes(o);
+        CHECK_EQ(srv.calls().size(), 1u);
+        CHECK_EQ(r.count, 1);
+        CHECK((srv.calls().at(0).params == std::map<std::string, std::string>{{"since", "2026-11-01"}}));
+    }
+    for (const json& missing : {json(nullptr), json("")}) {
+        FakeServer srv({changes_page(json::array({UPDATED}), true, missing)});
+        auto c = make_client(srv);
+        VehicleChangesOptions o;
+        o.since = "2026-11-01";
+        bool caught = false;
+        try {
+            c.all_vehicle_changes(o);
+        } catch (const PlateAPIError& e) {
+            caught = true;
+            CHECK_EQ(e.status_code(), 0);
+            CHECK(dynamic_cast<const BadRequestError*>(&e) == nullptr);
+        }
+        CHECK(caught);
+        CHECK_EQ(srv.calls().size(), 1u);
+    }
+    {
+        FakeServer srv({changes_page(json::array({UPDATED}), true, "c1"),
+                        changes_page(json::array({MERGED}), true, "c1")});
+        auto c = make_client(srv);
+        VehicleChangesOptions o;
+        o.since = "2026-11-01";
+        CHECK_THROWS(c.all_vehicle_changes(o), PlateAPIError);
+        CHECK_EQ(srv.calls().size(), 2u);
+    }
+    {
+        FakeServer srv({changes_page(json::array({UPDATED}), true, "c1"),
+                        res(429, json{{"detail", "Vehicle query rate limit exceeded. Try again later."}}, {{"Retry-After", "7200"}})});
+        auto c = make_client(srv);
+        VehicleChangesOptions o;
+        o.since = "2026-11-01";
+        CHECK_THROWS(c.all_vehicle_changes(o), RateLimitError);  // longer than max_wait: thrown, not slept
+        CHECK_EQ(srv.calls().size(), 2u);
+    }
+}
+
 // ---- account ----
 
 static void test_usage_logs_health() {
@@ -866,6 +1127,13 @@ int main() {
         {"walk_with_trims", test_walk_with_trims},
         {"walk_options", test_walk_options},
         {"walk_errors_stop_and_validation", test_walk_errors_stop_and_validation},
+        {"changes_params_and_fields", test_changes_params_and_fields},
+        {"changes_only_given_params_and_cursor", test_changes_only_given_params_and_cursor},
+        {"changes_missing_and_null_fields", test_changes_missing_and_null_fields},
+        {"changes_argument_errors_make_no_request", test_changes_argument_errors_make_no_request},
+        {"changes_errors", test_changes_errors},
+        {"all_changes_follows_the_cursor", test_all_changes_follows_the_cursor},
+        {"all_changes_single_page_and_guards", test_all_changes_single_page_and_guards},
         {"usage_logs_health", test_usage_logs_health},
         {"quick_start_from_010", test_quick_start_from_010},
     };

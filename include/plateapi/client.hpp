@@ -44,6 +44,14 @@ public:
                                              const std::string& model,
                                              const WalkOptions& options = {});
 
+    // One page of vehicles added, updated or merged since options.since. Pass since for the
+    // first page, then cursor = next_cursor while has_more. Needs since or cursor.
+    VehicleChangesResult vehicle_changes(const VehicleChangesOptions& options);
+
+    // Every change since options.since, following next_cursor to the last page, as one result
+    // (cursor is ignored). Store its until and pass it as since on the next sync.
+    VehicleChangesResult all_vehicle_changes(const VehicleChangesOptions& options);
+
     Usage usage();
 
     LogsResult logs(const LogsOptions& options = {});

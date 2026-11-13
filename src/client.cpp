@@ -20,6 +20,7 @@ static const std::set<std::string> VALID_STATES = {
 };
 static const std::set<std::string> VALID_VEHICLE_TYPES = {"car", "motorcycle"};
 static const std::string USER_AGENT = std::string("plateapi-cpp/") + VERSION;
+static const int MAX_CHANGES_LIMIT = 100;
 
 static std::string url_encode(CURL* curl, const std::string& value) {
     char* encoded = curl_easy_escape(curl, value.c_str(),
@@ -110,6 +111,13 @@ std::optional<double> json_opt<double>(const json& j, const std::string& key) {
     return std::nullopt;
 }
 
+template <>
+std::optional<bool> json_opt<bool>(const json& j, const std::string& key) {
+    if (j.is_object() && j.contains(key) && j[key].is_boolean())
+        return j[key].get<bool>();
+    return std::nullopt;
+}
+
 static Vehicle parse_vehicle(const json& j) {
     Vehicle v;
     v.make = json_opt<std::string>(j, "make");
@@ -162,6 +170,42 @@ static VehicleRecord parse_record(const json& j) {
     r.transmission = json_opt<std::string>(j, "transmission");
     r.detail = json_opt<std::string>(j, "detail");
     r.raw = j.is_null() ? "{}" : j.dump();
+    return r;
+}
+
+static VehicleChange parse_change(const json& j) {
+    VehicleChange c;
+    c.vehicle_id = json_opt<long long>(j, "vehicle_id");
+    c.change = json_opt<std::string>(j, "change");
+    c.changed_at = json_opt<std::string>(j, "changed_at");
+    if (j.is_object() && j.contains("new_years") && j["new_years"].is_array()) {
+        for (const auto& y : j["new_years"])
+            if (y.is_number()) c.new_years.push_back(y.get<int>());
+    }
+    c.merged_into = json_opt<long long>(j, "merged_into");
+    c.vehicle_type = json_opt<std::string>(j, "vehicle_type");
+    c.make = json_opt<std::string>(j, "make");
+    c.model = json_opt<std::string>(j, "model");
+    c.year_range = json_opt<std::string>(j, "year_range");
+    c.detail = json_opt<std::string>(j, "detail");
+    c.raw = j.dump();
+    return c;
+}
+
+static VehicleChangesResult parse_changes(const json& body) {
+    VehicleChangesResult r;
+    if (body.is_object() && body.contains("changes") && body["changes"].is_array()) {
+        for (const auto& c : body["changes"])
+            if (c.is_object()) r.changes.push_back(parse_change(c));
+    }
+    r.success = json_opt<bool>(body, "success").value_or(false);
+    r.since = json_opt<std::string>(body, "since");
+    r.until = json_opt<std::string>(body, "until");
+    r.type = json_opt<std::string>(body, "type");
+    r.count = json_opt<int>(body, "count").value_or(static_cast<int>(r.changes.size()));
+    r.has_more = json_opt<bool>(body, "has_more").value_or(false);
+    r.next_cursor = json_opt<std::string>(body, "next_cursor");
+    r.duration_ms = json_opt<double>(body, "duration_ms");
     return r;
 }
 
@@ -621,6 +665,60 @@ std::vector<WalkedVehicle> PlateAPI::walk_vehicles(const std::string& make,
         return true;
     });
     return out;
+}
+
+VehicleChangesResult PlateAPI::vehicle_changes(const VehicleChangesOptions& options) {
+    if (!options.since && !options.cursor)
+        throw std::invalid_argument("since is required unless cursor is given");
+    if (options.vehicle_type &&
+        VALID_VEHICLE_TYPES.find(*options.vehicle_type) == VALID_VEHICLE_TYPES.end())
+        throw std::invalid_argument("Invalid vehicle_type '" + *options.vehicle_type +
+                                    "'. Must be one of: car, motorcycle");
+    if (options.limit && (*options.limit < 1 || *options.limit > MAX_CHANGES_LIMIT))
+        throw std::invalid_argument("limit must be an integer from 1 to " +
+                                    std::to_string(MAX_CHANGES_LIMIT));
+
+    std::vector<std::pair<std::string, std::string>> params;
+    if (options.since) params.emplace_back("since", *options.since);
+    if (options.cursor) params.emplace_back("cursor", *options.cursor);
+    if (options.vehicle_type) params.emplace_back("type", *options.vehicle_type);
+    if (options.limit) params.emplace_back("limit", std::to_string(*options.limit));
+
+    auto resp = impl_->request("/api/v1/vehicles/changes", params);
+    return parse_changes(parse_json(resp.body));
+}
+
+VehicleChangesResult PlateAPI::all_vehicle_changes(const VehicleChangesOptions& options) {
+    if (!options.since) throw std::invalid_argument("since is required");
+
+    VehicleChangesOptions first = options;
+    first.cursor.reset();
+    VehicleChangesResult result = vehicle_changes(first);
+    std::vector<VehicleChange> changes = std::move(result.changes);
+    double total_ms = result.duration_ms.value_or(0.0);
+    std::set<std::string> sent;
+
+    while (result.has_more) {
+        if (!result.next_cursor || result.next_cursor->empty())
+            throw PlateAPIError("Changes feed said has_more but sent no next_cursor");
+        if (!sent.insert(*result.next_cursor).second)
+            throw PlateAPIError("Changes feed sent the same next_cursor twice");
+        // Later pages send the cursor (which carries since) plus the same type and limit.
+        VehicleChangesOptions next;
+        next.vehicle_type = options.vehicle_type;
+        next.cursor = result.next_cursor;
+        next.limit = options.limit;
+        result = vehicle_changes(next);
+        for (auto& c : result.changes) changes.push_back(std::move(c));
+        total_ms += result.duration_ms.value_or(0.0);
+    }
+
+    result.changes = std::move(changes);
+    result.count = static_cast<int>(result.changes.size());
+    result.has_more = false;
+    result.next_cursor.reset();
+    result.duration_ms = total_ms;
+    return result;
 }
 
 Usage PlateAPI::usage() {

@@ -183,7 +183,7 @@ Rules worth knowing:
   (database briefly unavailable) is retried by the SDK and then thrown as `ServerError`.
 - Trims are filed as separate models (`HILUX`, `HILUX SR`, `HILUX SR5 EXTRA CAB`), so to cover a
   base model walk every model name that starts with it. `walk_vehicles()` below does this.
-- The vehicle level is a list: a few paths return two records whose catalogue entries overlap in
+- The vehicle level is a list: a few paths return two records whose year ranges overlap in
   that year. Use each record's description and `vehicle_by_id()` to tell them apart.
 - `vehicle_id` identifies the variant, not the year: a variant returns the same ID under every
   model year it was sold.
@@ -332,6 +332,79 @@ then on each plate lookup query the table by `result.vehicle->vehicle_id` (or ev
 `result.candidate_ids()` when `match` is `multiple`). Store IDs, not text. The full guide is at
 [plateapi.com.au/docs/vehicles](https://plateapi.com.au/docs/vehicles/#vehicles-skus).
 
+## Keeping vehicle IDs current
+
+After the first walk you never need to walk the cascade again just to stay current.
+`all_vehicle_changes()` returns every vehicle added, updated or merged since a moment, oldest
+first. Store its `until` and pass it as `since` on the next sync.
+
+```cpp
+#include <cstdlib>
+#include <fstream>
+#include <string>
+
+#include <plateapi/client.hpp>
+
+int main() {
+    const std::string state_file = "plateapi-sync.txt";
+    std::string since = "2026-11-06";  // first run: the day of your first walk
+    {
+        std::ifstream in(state_file);
+        std::string saved;
+        if (std::getline(in, saved) && !saved.empty()) since = saved;
+    }
+
+    plateapi::PlateAPI client(std::getenv("PLATEAPI_KEY"));
+    auto result = client.all_vehicle_changes({.since = since});
+    for (const auto& c : result.changes) {
+        if (c.change == "merged") {
+            // repoint anything stored against *c.vehicle_id to *c.merged_into
+        } else if (c.change == "added") {
+            // a new ID; client.vehicle_by_id(*c.vehicle_id) if you need the full record
+        } else {  // "updated"
+            // c.new_years lists new model years; re-fetch the record if you store it
+        }
+    }
+
+    std::ofstream out(state_file);
+    out << result.until.value_or(since) << "\n";
+}
+```
+
+Each `VehicleChange` has:
+
+| Field | Meaning |
+|-------|---------|
+| `vehicle_id` | the vehicle that changed (for `merged`, the retired duplicate) |
+| `change` | `"added"`, `"updated"` or `"merged"` |
+| `changed_at` | when it happened, UTC, e.g. `"2026-11-18T03:12:44.120318Z"` |
+| `new_years` | model years that are new: all of them for `added` (empty while the record is `"basic"`), the added ones for `updated` (empty when only the record changed), empty for `merged` |
+| `merged_into` | for `merged`, the ID the duplicate now resolves to; `nullopt` otherwise |
+| `vehicle_type`, `make`, `model`, `year_range`, `detail` | a slim summary, as in the full record (for `merged`, of `merged_into`) |
+| `raw` | the change object as JSON text, exactly as returned |
+
+`VehicleChangesResult` fields: `success`, `since`, `until`, `type`, `count`, `changes`,
+`has_more`, `next_cursor`, `duration_ms`. From `all_vehicle_changes()`, `changes` holds every
+page in order, `count` is their total, `has_more` is `false`, `next_cursor` is `nullopt` and
+`duration_ms` is the sum of the pages.
+
+- `since` is an ISO 8601 string: a date (`"2026-11-01"`) or a date-time
+  (`"2026-11-01T00:00:00Z"`; no offset means UTC). Formatting a `std::chrono` time is up to you.
+- Changes go back 90 days and start on 2026-10-20; an older `since` throws `BadRequestError`
+  with the reason. Sync at least once a month.
+- Cars and motorcycles are separate feeds: pass `.vehicle_type = "motorcycle"` for bikes.
+- A vehicle first seen on a plate lookup appears as `added` with `detail` `"basic"`, then as
+  `updated` when its full record arrives. Vehicle IDs are never deleted.
+- To page yourself, `vehicle_changes({.since = since, .limit = 100})` returns one page; while
+  `has_more` is true, call `vehicle_changes({.cursor = result.next_cursor})`. `until` is the same
+  on every page. `all_vehicle_changes()` ignores `cursor`.
+- No `since` and no `cursor`, a `vehicle_type` other than `"car"` / `"motorcycle"`, or a `limit`
+  outside 1 to 100 throws `std::invalid_argument` before any request. If the API says
+  `has_more` but sends no new `next_cursor`, `all_vehicle_changes()` throws `PlateAPIError`
+  instead of looping.
+- Starter plan or above (Free and Lite throw `PermissionDeniedError`). Never counted against
+  your lookup quota; shares the 500 requests/minute vehicle database limit.
+
 ## Account
 
 ### Usage
@@ -396,7 +469,7 @@ the API's own.
 
 | Exception | HTTP | When |
 |-----------|------|------|
-| `BadRequestError` | 400 | invalid plate, state, cascade parameter or vehicle ID |
+| `BadRequestError` | 400 | invalid plate, state, cascade parameter, vehicle ID or changes feed parameter (`since` too old, bad `cursor`) |
 | `AuthenticationError` | 401 | missing, invalid or deactivated key; email not verified |
 | `PermissionDeniedError` | 403 | IP not on the key's allowlist, account banned, or vehicle database on a Free / Lite plan |
 | `NotFoundError` | 404 | `vehicle_by_id()` with an unknown ID |
